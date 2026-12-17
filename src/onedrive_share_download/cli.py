@@ -14,6 +14,8 @@ DEFAULT_ROOT = "/personal/ydai6_mdanderson_org/Documents/Mac data/Lung_PCA/scFFP
 DEFAULT_LOCAL_DEST = Path("./SHARE")
 DEFAULT_COOKIE_FILE = Path("./cookie.txt")
 
+MAX_THROTTLE_RETRIES = 8
+
 HEADERS = {
     "Accept": "application/json;odata=verbose",
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
@@ -56,30 +58,57 @@ def make_session(cookie_file: Path, site: str) -> requests.Session:
     return s
 
 
-def quote_path(p: str) -> str:
-    return p.replace("'", "''")
+def throttled_get(s: requests.Session, url: str, **kwargs) -> requests.Response:
+    """GET that waits and retries when SharePoint throttles us.
+
+    Throttling shows up as 429/503, or as a redirect to /_layouts/15/Throttle.htm.
+    """
+    wait = 30
+    for attempt in range(MAX_THROTTLE_RETRIES + 1):
+        r = s.get(url, **kwargs)
+        if r.status_code not in (429, 503) and not r.url.endswith("/Throttle.htm"):
+            return r
+        if attempt == MAX_THROTTLE_RETRIES:
+            break
+        hints = [x.headers.get("Retry-After", "") for x in [*r.history, r]]
+        delay = max([wait] + [int(h) for h in hints if h.isdigit()])
+        r.close()
+        print(f"  throttled by SharePoint, waiting {delay}s")
+        time.sleep(delay)
+        wait = min(wait * 2, 600)
+    r.close()
+    sys.exit("SharePoint is still throttling requests. Wait a while, then re-run to resume.")
 
 
 def api_get(s: requests.Session, url: str) -> dict:
-    r = s.get(url, timeout=60)
+    r = throttled_get(s, url, timeout=60)
     if r.status_code in (401, 403):
-        sys.exit(f"Auth failed ({r.status_code}). Cookie likely expired.")
+        sys.exit(
+            f"Access denied ({r.status_code}). The cookie may have expired, rtFa may be missing, "
+            "or your account may not have access to this folder itself (try a subfolder)."
+        )
     r.raise_for_status()
     return r.json()
 
 
-def folder_endpoint(site: str, server_rel: str) -> str:
-    enc = urllib.parse.quote(quote_path(server_rel), safe="")
-    return f"{site}/_api/web/GetFolderByServerRelativeUrl('{enc}')"
+def _endpoint(site: str, kind: str, server_rel: str, tail: str) -> str:
+    # Pass the path as a query-string parameter alias. With the path inline in
+    # Get*ByServerRelativeUrl('...'), SharePoint cuts it at "#" (so a folder named
+    # "#3" lists its parent, recursing forever) and rejects some paths with a 400.
+    value = urllib.parse.quote("'" + server_rel.replace("'", "''") + "'", safe="")
+    return f"{site}/_api/web/Get{kind}ByServerRelativePath(decodedurl=@p){tail}?@p={value}"
 
 
-def file_endpoint(site: str, server_rel: str) -> str:
-    enc = urllib.parse.quote(quote_path(server_rel), safe="")
-    return f"{site}/_api/web/GetFileByServerRelativeUrl('{enc}')"
+def folder_endpoint(site: str, server_rel: str, tail: str = "") -> str:
+    return _endpoint(site, "Folder", server_rel, tail)
+
+
+def file_endpoint(site: str, server_rel: str, tail: str = "") -> str:
+    return _endpoint(site, "File", server_rel, tail)
 
 
 def get_file_meta(s: requests.Session, site: str, server_rel: str) -> dict | None:
-    r = s.get(file_endpoint(site, server_rel), timeout=30)
+    r = throttled_get(s, file_endpoint(site, server_rel), timeout=30)
     if r.status_code == 404:
         return None
     if r.status_code in (401, 403):
@@ -90,10 +119,9 @@ def get_file_meta(s: requests.Session, site: str, server_rel: str) -> dict | Non
 
 
 def list_folder(s: requests.Session, site: str, server_rel: str):
-    base = folder_endpoint(site, server_rel)
     subfolders, files = [], []
 
-    page = api_get(s, f"{base}/Folders")
+    page = api_get(s, folder_endpoint(site, server_rel, "/Folders"))
     while True:
         for f in page["d"]["results"]:
             if f["Name"] in ("Forms",):
@@ -104,7 +132,7 @@ def list_folder(s: requests.Session, site: str, server_rel: str):
             break
         page = api_get(s, nxt)
 
-    page = api_get(s, f"{base}/Files")
+    page = api_get(s, folder_endpoint(site, server_rel, "/Files"))
     while True:
         for f in page["d"]["results"]:
             files.append({
@@ -124,11 +152,11 @@ def download_file(s: requests.Session, site: str, server_rel: str, dest: Path, e
     if dest.exists() and dest.stat().st_size == expected_size and expected_size > 0:
         print(f"  skip (exists): {dest}")
         return
-    url = f"{file_endpoint(site, server_rel)}/$value"
+    url = file_endpoint(site, server_rel, "/$value")
     tmp = dest.with_suffix(dest.suffix + ".part")
     dest.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    with s.get(url, stream=True, timeout=300) as r:
+    with throttled_get(s, url, stream=True, timeout=300) as r:
         if r.status_code in (401, 403):
             sys.exit(f"Auth failed mid-download ({r.status_code}) — cookie expired.")
         r.raise_for_status()

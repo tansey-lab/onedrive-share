@@ -19,8 +19,8 @@ session cookie that your browser uses. We:
 
 1. Read the cookie from a local file.
 2. Recursively enumerate the target folder via
-   `GetFolderByServerRelativeUrl(...)/Folders` and `/Files`.
-3. Stream each file from `GetFileByServerRelativeUrl(...)/$value` to disk.
+   `GetFolderByServerRelativePath(...)/Folders` and `/Files`.
+3. Stream each file from `GetFileByServerRelativePath(...)/$value` to disk.
 
 Re-running `download` skips any file whose local size already matches the
 server, so it's safely resumable if the cookie expires mid-run.
@@ -132,6 +132,15 @@ uv run python -m onedrive_share_download list
   so a partial file from a killed run won't be mistaken for complete.
 
 Just re-run the same command after refreshing the cookie.
+
+If SharePoint throttles the session, the tool waits (honouring `Retry-After`)
+and retries. Avoid running several copies at once, which triggers throttling.
+
+## Access denied on the folder in the link
+
+A share link can open a folder where you only have access to some of the items
+inside it. The browser shows those items, but listing the folder itself returns
+403. Point `--path` at each subfolder you can see instead.
 
 ## Project layout
 
